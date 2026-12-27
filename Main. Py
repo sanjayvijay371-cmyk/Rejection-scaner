@@ -1,0 +1,170 @@
+import random
+import threading
+import pandas as pd
+import yfinance as yf
+from kivy.app import App
+from kivy.clock import Clock
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.button import Button
+from kivy.uix.label import Label
+from kivy.uix.scrollview import ScrollView
+
+START_TIME = "09:40"
+LAST_SIGNAL_TIME = "15:05"
+WICK_RATIO = 1.0
+EMA_PERIOD = 17
+TOP_N = 50
+
+# Put the full NSE equity symbol list here, each ending with .NS
+# Example: ["RELIANCE.NS", "TCS.NS", ...]
+SYMBOLS = ["RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS", "SBIN.NS"]
+
+
+def load_candles(symbol, interval="5m", period="1d"):
+    df = yf.download(symbol, period=period, interval=interval, progress=False)
+    if df.empty:
+        return None
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    if df.index.tz is not None:
+        df.index = df.index.tz_convert("Asia/Kolkata")
+    df["EMA17"] = df["Close"].ewm(span=EMA_PERIOD, adjust=False).mean()
+    return df
+
+
+def is_green(c):
+    return c["Close"] > c["Open"]
+
+
+def is_red(c):
+    return c["Close"] < c["Open"]
+
+
+def upper_wick(c):
+    return c["High"] - max(c["Open"], c["Close"])
+
+
+def body(c):
+    return abs(c["Close"] - c["Open"])
+
+
+def find_signal(df):
+    df = df[df.index.strftime("%H:%M") >= START_TIME]
+    n = len(df)
+    rows = [df.iloc[i] for i in range(n)]
+    times = list(df.index)
+
+    for i in range(n - 1):
+        c1, c2 = rows[i], rows[i + 1]
+        if not (is_green(c1) and body(c1) > 0 and upper_wick(c1) >= WICK_RATIO * body(c1)):
+            continue
+        if not (is_red(c2) and c2["High"] <= c1["High"] and c2["Low"] >= c1["Low"]):
+            continue
+        c1_high = c1["High"]
+
+        for b in range(i + 2, n - 2):
+            B = rows[b]
+            if not (is_green(B) and B["High"] > c1_high):
+                continue
+            r1, r2 = rows[b + 1], rows[b + 2]
+            if not (is_red(r1) and is_red(r2)):
+                continue
+            if r1["Volume"] + r2["Volume"] <= B["Volume"]:
+                continue
+            if not (r2["Close"] < c1_high):
+                continue
+
+            for t in range(b + 3, n):
+                T = rows[t]
+                prev = rows[t - 1]
+                if is_red(T) and prev["Close"] > prev["EMA17"] and T["Close"] < T["EMA17"]:
+                    stop = max(rows[t - 1]["High"], rows[t - 2]["High"])
+                    return {
+                        "signal_time": times[t],
+                        "entry": float(T["Close"]),
+                        "stop": float(stop),
+                    }
+    return None
+
+
+def top_gainers(symbols, n=TOP_N, batch=100):
+    changes = []
+    for k in range(0, len(symbols), batch):
+        chunk = symbols[k:k + batch]
+        data = yf.download(chunk, period="5d", interval="1d", progress=False, group_by="ticker")
+        for s in chunk:
+            try:
+                d = data[s].dropna()
+                if len(d) < 2:
+                    continue
+                prev_close = float(d["Close"].iloc[-2])
+                last = float(d["Close"].iloc[-1])
+                changes.append((s, (last - prev_close) / prev_close * 100))
+            except Exception:
+                continue
+    changes.sort(key=lambda x: x[1], reverse=True)
+    return [s for s, _ in changes[:n]]
+
+
+def run_scan():
+    watch = top_gainers(SYMBOLS)
+    signals = []
+    for s in watch:
+        df = load_candles(s)
+        if df is None:
+            continue
+        sig = find_signal(df)
+        if sig and sig["signal_time"].strftime("%H:%M") <= LAST_SIGNAL_TIME:
+            sig["symbol"] = s
+            signals.append(sig)
+    if not signals:
+        return None
+    first_time = min(x["signal_time"] for x in signals)
+    same_candle = [x for x in signals if x["signal_time"] == first_time]
+    return random.choice(same_candle)
+
+
+class ScannerApp(App):
+    def build(self):
+        root = BoxLayout(orientation="vertical", padding=10, spacing=10)
+        self.button = Button(text="Scan", size_hint_y=None, height=120, font_size=28)
+        self.button.bind(on_release=self.start_scan)
+        root.add_widget(self.button)
+        scroll = ScrollView()
+        self.result = Label(text="Press Scan", size_hint_y=None, font_size=22, halign="left", valign="top")
+        self.result.bind(width=lambda *a: setattr(self.result, "text_size", (self.result.width, None)))
+        self.result.bind(texture_size=lambda *a: setattr(self.result, "height", self.result.texture_size[1]))
+        scroll.add_widget(self.result)
+        root.add_widget(scroll)
+        return root
+
+    def start_scan(self, *args):
+        self.button.disabled = True
+        self.result.text = "Scanning..."
+        threading.Thread(target=self.worker, daemon=True).start()
+
+    def worker(self):
+        try:
+            sig = run_scan()
+            if sig is None:
+                text = "No signal right now."
+            else:
+                text = (
+                    "SHORT SIGNAL\n"
+                    "Stock: " + sig["symbol"] + "\n"
+                    "Time: " + sig["signal_time"].strftime("%H:%M") + "\n"
+                    "Entry: " + str(round(sig["entry"], 2)) + "\n"
+                    "Stop loss: " + str(round(sig["stop"], 2)) + "\n"
+                    "Exit at 15:05 if stop not hit"
+                )
+        except Exception as e:
+            text = "Error: " + str(e)
+        Clock.schedule_once(lambda dt: self.show(text))
+
+    def show(self, text):
+        self.result.text = text
+        self.button.disabled = False
+
+
+if __name__ == "__main__":
+    ScannerApp().run()
